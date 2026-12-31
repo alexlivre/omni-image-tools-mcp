@@ -16,26 +16,94 @@ jobs:
     # Uses Trusted Publishing (no token exposed). Requires configuring the
     # publisher at: https://pypi.org/manage/account/publishing/
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.10"
-      - name: Validate tag matches project version
+      - name: Validate version and check PyPI
+        id: check
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ -n "$GITHUB_REF_NAME" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
-            tag_version="${GITHUB_REF_NAME#v}"
-            project_version="$(uv run python -c "import re; m=re.search(r'^version\s*=\s*[\"\x27]([^\"\x27]+)', open('pyproject.toml').read(), re.M); print(m.group(1))")"
-            if [ "$tag_version" != "$project_version" ]; then
-              echo "::error::Tag '$GITHUB_REF_NAME' does not match project version '$project_version' in pyproject.toml. Bump pyproject.toml to match the tag (or vice versa) before publishing."
-              exit 1
-            fi
-            echo "Tag '$GITHUB_REF_NAME' matches project version '$project_version'."
-          else
-            echo "Manual workflow_dispatch run — publishing current pyproject.toml version."
-          fi
+          uv run python - <<'PY'
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          text = open("pyproject.toml", encoding="utf-8").read()
+          project_section = re.search(r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)", text)
+          if not project_section:
+              print("::error::Could not find [project] section in pyproject.toml.")
+              sys.exit(1)
+          body = project_section.group(1)
+          name_match = re.search(r'^name\s*=\s*["\']([^"\']+)', body, re.M)
+          version_match = re.search(r'^version\s*=\s*["\']([^"\']+)', body, re.M)
+          if not name_match or not version_match:
+              print("::error::Could not read project name/version from pyproject.toml.")
+              sys.exit(1)
+
+          pkg_name = name_match.group(1)
+          project_version = version_match.group(1)
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+
+          if ref_name.startswith("v"):
+              tag_version = ref_name[1:]
+              if tag_version != project_version:
+                  print(
+                      f"::error::Tag '{ref_name}' does not match project version "
+                      f"'{project_version}' in pyproject.toml. Bump pyproject.toml "
+                      "to match the tag (or vice versa) before publishing."
+                  )
+                  sys.exit(1)
+              print(f"Tag '{ref_name}' matches project version '{project_version}'.")
+          else:
+              print(f"Manual workflow_dispatch run — checking {pkg_name}=={project_version}.")
+
+          url = f"https://pypi.org/pypi/{pkg_name}/{project_version}/json"
+          already_published = False
+          try:
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  already_published = resp.status == 200
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  already_published = False
+              else:
+                  print(f"::warning::Could not verify PyPI status (HTTP {exc.code}); proceeding with publish.")
+          except Exception as exc:
+              print(f"::warning::Could not verify PyPI status ({exc}); proceeding with publish.")
+
+          out_path = os.environ.get("GITHUB_OUTPUT")
+          if already_published:
+              if event_name == "push":
+                  print(
+                      f"::notice::{pkg_name} {project_version} is already published on PyPI; "
+                      "skipping duplicate upload."
+                  )
+                  if out_path:
+                      with open(out_path, "a", encoding="utf-8") as fh:
+                          fh.write("skip=true\n")
+                  sys.exit(0)
+              print(
+                  f"::error::{pkg_name} {project_version} is already published on PyPI. "
+                  "Bump 'version' in pyproject.toml before running workflow_dispatch."
+              )
+              sys.exit(1)
+
+          if out_path:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write("skip=false\n")
+          print(f"{pkg_name} {project_version} is not yet on PyPI; proceeding.")
+          PY
       - name: Build sdist + wheel
+        if: steps.check.outputs.skip != 'true'
         run: uv build
       - name: Publish to PyPI
+        if: steps.check.outputs.skip != 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
